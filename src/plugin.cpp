@@ -299,6 +299,12 @@ namespace
 			descs[PARAM_SEED] = seed;
 			descs[PARAM_POSITION] = position;
 			descs[PARAM_GAIN] = gain;
+			// Linear mappings: Studio stores each float instance with a curve from the 0-1 control
+			// range to the parameter's range, and a linear one is just (0, min) to (1, max).
+			for (Param p : {PARAM_STRETCH, PARAM_WINDOW, PARAM_WIDTH, PARAM_POSITION, PARAM_GAIN})
+			{
+				descs[p].floatdesc.mapping_type = FMOD_DSP_PARAMETER_FLOAT_MAPPING_TYPE_LINEAR;
+			}
 			built = true;
 		}
 		return descs;
