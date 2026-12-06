@@ -1,0 +1,6 @@
+build/
+out/
+studio/TestProject/
+*.wav
+__pycache__/
+
