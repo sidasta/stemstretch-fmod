@@ -1,10 +1,11 @@
 ﻿"""Compare the plug-in's output with StemStretch's Python reference on the same source.
 
     python tools/compare.py <source.wav> <plugin_out.wav> <stretch> <width> <window>
-                            [--stemstretch <StemStretch repo>]
+                            [--multires] [--focus F --tonic N --minor] [--stemstretch <StemStretch repo>]
 
-Renders the reference with StemStretch's stretch.py (classic settings: one window, no focus,
-same stretch and width) and prints, for both: loudness against the source section they
+Renders the reference with StemStretch's stretch.py with the same settings (classic by
+default: one window, no focus; --multires for its three bands; --focus for key focus on
+--tonic, 0 = C, major unless --minor) and prints, for both: loudness against the source section they
 read, stereo correlation, and how closely their long-term spectra match (correlation of
 1/3-octave band levels, and the largest band difference in dB). The two use different
 random phases, so the waveforms differ; the statistics should not.
@@ -52,6 +53,10 @@ def main():
     ap.add_argument("stretch", type=float)
     ap.add_argument("width", type=float)
     ap.add_argument("window", type=float)
+    ap.add_argument("--multires", action="store_true")
+    ap.add_argument("--focus", type=float, default=0.0)
+    ap.add_argument("--tonic", type=int, default=0)
+    ap.add_argument("--minor", action="store_true")
     ap.add_argument("--stemstretch", default=str(Path(__file__).resolve().parents[2] / "StemStretch"))
     a = ap.parse_args()
     sys.path.insert(0, a.stemstretch)
@@ -65,8 +70,9 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         ref_path = Path(tmp) / "ref.ogg"
-        s = st.StretchSettings(stretch=a.stretch, multires=False, window=a.window, width=a.width, focus=0.0, fade=0.5)
-        st.render(section, sr, s, ref_path)
+        s = st.StretchSettings(stretch=a.stretch, multires=a.multires, window=a.window, width=a.width, focus=a.focus,
+                               focus_mode="key", fade=0.5)
+        st.render(section, sr, s, ref_path, key=(a.tonic, "minor" if a.minor else "major"))
         ref, _ = sf.read(str(ref_path), dtype="float32", always_2d=True)
 
     pb, edges = stats("plug-in", out, section, sr)

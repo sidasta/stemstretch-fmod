@@ -18,6 +18,8 @@ namespace stemstretch
 		long long frames = 0;
 		std::vector<float> samples; // interleaved
 		std::vector<unsigned char> raw; // the bytes as given, for getparameterdata
+		std::vector<float> chroma;       // 12 per chromaHop frames, for chord focus (ComputeChroma)
+		int chromaHop = 0;
 
 		float At(long long frame, int channel) const
 		{

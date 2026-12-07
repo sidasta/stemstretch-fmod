@@ -38,27 +38,64 @@ if (!stem)
 }
 console.log("data file: " + stem.assetPath + " " + stem.id);
 
-// A float parameter's curve maps the control's 0-1 range to the parameter's range; the
-// plug-in's float parameters are linear, so it is (0, min) to (1, max).
-function curve(min, max)
-{
-	return "{(0.000000," + min.toFixed(6) + ")(1.000000," + max.toFixed(6) + ")}";
-}
+// The plug-in's parameters in its own order: [class, name, default, float range or int range].
+var StemStretchParams = [
+	["DataPluginParameter", "Source"],
+	["FloatPluginParameter", "Stretch", 8, [1, 100]],
+	["FloatPluginParameter", "Window", 0.25, [0.02, 4]],
+	["FloatPluginParameter", "Width", 1, [0, 1]],
+	["IntPluginParameter", "Seed", 1, [0, 1000000]],
+	["FloatPluginParameter", "Position", 0, [0, 36000]],
+	["FloatPluginParameter", "Gain", 0, [-60, 12]],
+	["BoolPluginParameter", "Multires", true],
+	["FloatPluginParameter", "LowCut", 0, [0, 2000]],
+	["FloatPluginParameter", "HighCut", 0, [0, 20000]],
+	["FloatPluginParameter", "Focus", 0, [0, 1]],
+	["IntPluginParameter", "FocusMode", 1, [0, 1]],
+	["IntPluginParameter", "Tonic", 0, [0, 11]],
+	["IntPluginParameter", "Scale", 0, [0, 1]],
+	["FloatPluginParameter", "FocusCents", 30, [5, 100]],
+];
 
-function addParam(plugin, cls, name, value, range)
+// Gives a StemStretch instrument every parameter it lacks, on the end (an instrument made for an
+// older plug-in has a prefix of the list). Studio refuses to build an instance whose parameters
+// don't match the plug-in's: same order, an int's range as the plug-in's, a float's curve from
+// the 0-1 control to its range (the plug-in's floats are linear).
+function ensureStemStretchParams(plugin, stem)
 {
-	var p = project.create(cls);
-	p.name = name;
-	if (value !== undefined)
+	var have = plugin.pluginParameters.length;
+	for (var i = 0; i < have; ++i)
 	{
-		p.value = value;
+		if (plugin.pluginParameters[i].name !== StemStretchParams[i][1])
+		{
+			throw new Error("StemStretch instrument parameter " + i + " is " + plugin.pluginParameters[i].name + ", expected " + StemStretchParams[i][1]);
+		}
 	}
-	if (range)
+	for (var j = have; j < StemStretchParams.length; ++j)
 	{
-		p.curve = curve(range[0], range[1]);
+		var spec = StemStretchParams[j];
+		var p = project.create(spec[0]);
+		p.name = spec[1];
+		if (spec[0] === "DataPluginParameter")
+		{
+			p.referenceableData = stem;
+		}
+		else
+		{
+			p.value = spec[2];
+		}
+		if (spec[0] === "FloatPluginParameter")
+		{
+			p.curve = "{(0.000000," + spec[3][0].toFixed(6) + ")(1.000000," + spec[3][1].toFixed(6) + ")}";
+		}
+		if (spec[0] === "IntPluginParameter")
+		{
+			p.minimumValue = spec[3][0];
+			p.maximumValue = spec[3][1];
+		}
+		plugin.relationships.pluginParameters.add(p);
 	}
-	plugin.relationships.pluginParameters.add(p);
-	return p;
+	return StemStretchParams.length - have;
 }
 
 function makeEvent(name, async, marker)
@@ -75,17 +112,7 @@ function makeEvent(name, async, marker)
 	var plugin = project.create("Plugin");
 	plugin.identifier = "StemStretch";
 	sound.plugin = plugin;
-	// One parameter object per DSP parameter, in the plug-in's own order (the relationship is ordered).
-	var source = addParam(plugin, "DataPluginParameter", "Source", undefined);
-	source.referenceableData = stem;
-	addParam(plugin, "FloatPluginParameter", "Stretch", 8, [1, 100]);
-	addParam(plugin, "FloatPluginParameter", "Window", 0.25, [0.02, 4]);
-	addParam(plugin, "FloatPluginParameter", "Width", 1, [0, 1]);
-	var seed = addParam(plugin, "IntPluginParameter", "Seed", 1);
-	seed.minimumValue = 0; // an int parameter's range must match the plug-in's
-	seed.maximumValue = 1000000;
-	addParam(plugin, "FloatPluginParameter", "Position", 0, [0, 36000]);
-	addParam(plugin, "FloatPluginParameter", "Gain", 0, [-60, 12]);
+	ensureStemStretchParams(plugin, stem);
 	if (marker === "loop")
 	{
 		var region = project.create("LoopRegion");
@@ -99,7 +126,7 @@ function makeEvent(name, async, marker)
 		event.markerTracks[0].addSustainPoint(5);
 	}
 	event.relationships.banks.add(bank);
-	console.log("made event:/" + name + " (async " + async + ", " + marker + "), source param bytes " + plugin.pluginParameters[0].value.length);
+	console.log("made event:/" + name + " (async " + async + ", " + marker + ")");
 }
 
 makeEvent("LoopAsync", true, "loop");

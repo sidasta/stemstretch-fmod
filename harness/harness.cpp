@@ -1,8 +1,9 @@
 // Headless test harness: runs FMOD in non-real-time mode (WAVWRITER_NRT) and writes the
 // mix to a WAV, so the plug-in can be checked without a sound card, a window or FMOD Studio.
 //
-//   harness core   <plugin.dll> <source.wav> <out.wav> <seconds> [stretch] [width] [window]
-//       Loads the plug-in into FMOD Core, hands it the WAV as its Source data, plays it.
+//   harness core   <plugin.dll> <source.wav> <out.wav> <seconds> [stretch] [width] [window] [Name=value ...]
+//       Loads the plug-in into FMOD Core, hands it the WAV as its Source data, plays it. Any other
+//       parameter can be set by name (Multires=0, Focus=0.8, FocusMode=0, Tonic=9, LowCut=60 ...).
 //   harness studio <plugin.dll> <bank dir> <event path> <out.wav> <seconds>
 //       Loads the plug-in and every bank in the folder into the Studio API and plays the
 //       event: the Source data comes from the bank. With the same stretch, width, window and
@@ -84,6 +85,39 @@ namespace
 		return FindInGraph(head, 0);
 	}
 
+	// Sets a parameter by its name, whatever its type.
+	void SetNamed(FMOD::DSP* dsp, const char* assignment)
+	{
+		const char* eq = std::strchr(assignment, '=');
+		if (!eq)
+		{
+			std::fprintf(stderr, "expected Name=value, got %s\n", assignment);
+			std::exit(2);
+		}
+		const std::string name(assignment, eq - assignment);
+		const char* value = eq + 1;
+		int count = 0;
+		dsp->getNumParameters(&count);
+		for (int i = 0; i < count; ++i)
+		{
+			FMOD_DSP_PARAMETER_DESC* desc = nullptr;
+			if (dsp->getParameterInfo(i, &desc) != FMOD_OK || name != desc->name)
+			{
+				continue;
+			}
+			switch (desc->type)
+			{
+			case FMOD_DSP_PARAMETER_TYPE_FLOAT: Check(dsp->setParameterFloat(i, (float)std::atof(value)), name.c_str()); break;
+			case FMOD_DSP_PARAMETER_TYPE_INT: Check(dsp->setParameterInt(i, std::atoi(value)), name.c_str()); break;
+			case FMOD_DSP_PARAMETER_TYPE_BOOL: Check(dsp->setParameterBool(i, std::atoi(value) != 0), name.c_str()); break;
+			default: std::fprintf(stderr, "%s can't be set from the command line\n", name.c_str()); std::exit(2);
+			}
+			return;
+		}
+		std::fprintf(stderr, "no parameter named %s\n", name.c_str());
+		std::exit(2);
+	}
+
 	int RunCore(int argc, char** argv)
 	{
 		if (argc < 6)
@@ -111,6 +145,10 @@ namespace
 		Check(dsp->setParameterFloat(1, stretch), "Stretch");
 		Check(dsp->setParameterFloat(3, width), "Width");
 		Check(dsp->setParameterFloat(2, window), "Window");
+		for (int a = 9; a < argc; ++a)
+		{
+			SetNamed(dsp, argv[a]);
+		}
 		char info[64] = {};
 		void* d = nullptr;
 		unsigned int len = 0;

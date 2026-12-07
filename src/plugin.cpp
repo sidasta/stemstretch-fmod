@@ -8,6 +8,16 @@
 //   Seed      int    random-phase seed: the same seed and start give the same sound
 //   Position  float  read position in the source, seconds (set to jump; read to see where it is)
 //   Gain      float  dB
+//   Multires  bool   three bands, each with its own window (Window is then unused)
+//   LowCut    float  Hz, 0 = off
+//   HighCut   float  Hz, 0 = off
+//   Focus     float  0..1, pull the spectrum toward the key's or chord's pitch classes
+//   FocusMode int    Key or Chord (the source's own chroma)
+//   Tonic     int    C..B, for Key
+//   Scale     int    Major or Minor, for Key
+//   FocusCents float width of the kept region round each pitch
+//
+// New parameters only ever go on the end: Studio stores instances by index.
 //
 // Threading: FMOD calls setparameterdata from the API/loading thread and process from the
 // mixer thread. A new source is published through an atomic pointer and picked up at the
@@ -45,6 +55,14 @@ namespace
 		PARAM_SEED,
 		PARAM_POSITION,
 		PARAM_GAIN,
+		PARAM_MULTIRES,
+		PARAM_LOWCUT,
+		PARAM_HIGHCUT,
+		PARAM_FOCUS,
+		PARAM_FOCUSMODE,
+		PARAM_TONIC,
+		PARAM_SCALE,
+		PARAM_FOCUSCENTS,
 		PARAM_COUNT
 	};
 
@@ -55,7 +73,9 @@ namespace
 		std::atomic<SourceAudio*> retired{nullptr};
 		SourceAudio* current = nullptr;
 		std::atomic<float> stretch{8.0f}, window{0.25f}, width{1.0f}, gainDb{0.0f};
-		std::atomic<int> seed{1};
+		std::atomic<float> lowCut{0.0f}, highCut{0.0f}, focus{0.0f}, focusCents{30.0f};
+		std::atomic<int> seed{1}, focusMode{1}, tonic{0}, scale{0};
+		std::atomic<bool> multires{true};
 		std::atomic<double> requestedPosition{-1.0};
 		std::atomic<double> position{0.0};
 		std::atomic<bool> resetRequested{false};
@@ -126,6 +146,14 @@ namespace
 		p.width = inst->width;
 		p.seed = inst->seed;
 		p.gainDb = inst->gainDb;
+		p.multires = inst->multires;
+		p.lowCut = inst->lowCut;
+		p.highCut = inst->highCut;
+		p.focus = inst->focus;
+		p.focusMode = inst->focusMode == 0 ? stemstretch::FocusMode::Key : stemstretch::FocusMode::Chord;
+		p.tonic = inst->tonic;
+		p.scale = inst->scale;
+		p.focusCents = inst->focusCents;
 		inst->engine.SetParams(p);
 
 		if (out->numchannels == StretchEngine::OutChannels)
@@ -161,6 +189,10 @@ namespace
 		case PARAM_WIDTH: inst->width = value; return FMOD_OK;
 		case PARAM_POSITION: inst->requestedPosition = value; return FMOD_OK;
 		case PARAM_GAIN: inst->gainDb = value; return FMOD_OK;
+		case PARAM_LOWCUT: inst->lowCut = value; return FMOD_OK;
+		case PARAM_HIGHCUT: inst->highCut = value; return FMOD_OK;
+		case PARAM_FOCUS: inst->focus = value; return FMOD_OK;
+		case PARAM_FOCUSCENTS: inst->focusCents = value; return FMOD_OK;
 		}
 		return FMOD_ERR_INVALID_PARAM;
 	}
@@ -176,6 +208,10 @@ namespace
 		case PARAM_WIDTH: v = inst->width; break;
 		case PARAM_POSITION: v = (float)inst->position.load(); break;
 		case PARAM_GAIN: v = inst->gainDb; break;
+		case PARAM_LOWCUT: v = inst->lowCut; break;
+		case PARAM_HIGHCUT: v = inst->highCut; break;
+		case PARAM_FOCUS: v = inst->focus; break;
+		case PARAM_FOCUSCENTS: v = inst->focusCents; break;
 		default: return FMOD_ERR_INVALID_PARAM;
 		}
 		if (value)
@@ -189,30 +225,87 @@ namespace
 		return FMOD_OK;
 	}
 
+	const char* const FocusModeNames[] = {"Key", "Chord"};
+	const char* const TonicNames[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+	const char* const ScaleNames[] = {"Major", "Minor"};
+
+	std::atomic<int>* IntSlot(Instance* inst, int index)
+	{
+		switch (index)
+		{
+		case PARAM_SEED: return &inst->seed;
+		case PARAM_FOCUSMODE: return &inst->focusMode;
+		case PARAM_TONIC: return &inst->tonic;
+		case PARAM_SCALE: return &inst->scale;
+		}
+		return nullptr;
+	}
+
 	FMOD_RESULT F_CALL SetInt(FMOD_DSP_STATE* state, int index, int value)
 	{
-		if (index != PARAM_SEED)
+		std::atomic<int>* slot = IntSlot(Get(state), index);
+		if (!slot)
 		{
 			return FMOD_ERR_INVALID_PARAM;
 		}
-		Get(state)->seed = value;
+		*slot = value;
 		return FMOD_OK;
 	}
 
 	FMOD_RESULT F_CALL GetInt(FMOD_DSP_STATE* state, int index, int* value, char* text)
 	{
-		if (index != PARAM_SEED)
+		std::atomic<int>* slot = IntSlot(Get(state), index);
+		if (!slot)
 		{
 			return FMOD_ERR_INVALID_PARAM;
 		}
-		const int v = Get(state)->seed;
+		const int v = *slot;
 		if (value)
 		{
 			*value = v;
 		}
 		if (text)
 		{
-			std::snprintf(text, FMOD_DSP_GETPARAM_VALUESTR_LENGTH, "%d", v);
+			const char* name = nullptr;
+			if (index == PARAM_FOCUSMODE && v >= 0 && v < 2) name = FocusModeNames[v];
+			if (index == PARAM_TONIC && v >= 0 && v < 12) name = TonicNames[v];
+			if (index == PARAM_SCALE && v >= 0 && v < 2) name = ScaleNames[v];
+			if (name)
+			{
+				std::snprintf(text, FMOD_DSP_GETPARAM_VALUESTR_LENGTH, "%s", name);
+			}
+			else
+			{
+				std::snprintf(text, FMOD_DSP_GETPARAM_VALUESTR_LENGTH, "%d", v);
+			}
+		}
+		return FMOD_OK;
+	}
+
+	FMOD_RESULT F_CALL SetBool(FMOD_DSP_STATE* state, int index, FMOD_BOOL value)
+	{
+		if (index != PARAM_MULTIRES)
+		{
+			return FMOD_ERR_INVALID_PARAM;
+		}
+		Get(state)->multires = value != 0;
+		return FMOD_OK;
+	}
+
+	FMOD_RESULT F_CALL GetBool(FMOD_DSP_STATE* state, int index, FMOD_BOOL* value, char* text)
+	{
+		if (index != PARAM_MULTIRES)
+		{
+			return FMOD_ERR_INVALID_PARAM;
+		}
+		const bool v = Get(state)->multires;
+		if (value)
+		{
+			*value = v ? 1 : 0;
+		}
+		if (text)
+		{
+			std::snprintf(text, FMOD_DSP_GETPARAM_VALUESTR_LENGTH, "%s", v ? "On" : "Off");
 		}
 		return FMOD_OK;
 	}
@@ -239,6 +332,7 @@ namespace
 			return FMOD_ERR_FORMAT;
 		}
 		stemstretch::Resample(*audio, inst->engine.SampleRate());
+		stemstretch::ComputeChroma(*audio);
 		audio->raw.assign(static_cast<unsigned char*>(data), static_cast<unsigned char*>(data) + length);
 		delete inst->pending.exchange(audio);
 		return FMOD_OK;
@@ -299,9 +393,28 @@ namespace
 			descs[PARAM_SEED] = seed;
 			descs[PARAM_POSITION] = position;
 			descs[PARAM_GAIN] = gain;
+			FMOD_DSP_DECLARE_PARAMDESC_BOOL(multires, "Multires", "Three bands, each with its own window (Window unused)", nullptr, true);
+			FMOD_DSP_DECLARE_PARAMDESC_FLOAT(lowCut, "LowCut", "Low cut (0 = off)", "Hz", 0.0f, 2000.0f, 0.0f);
+			FMOD_DSP_DECLARE_PARAMDESC_FLOAT(highCut, "HighCut", "High cut (0 = off)", "Hz", 0.0f, 20000.0f, 0.0f);
+			FMOD_DSP_DECLARE_PARAMDESC_FLOAT(focus, "Focus", "Pull the spectrum toward the key's or chord's pitches", "", 0.0f, 1.0f, 0.0f);
+			FMOD_DSP_DECLARE_PARAMDESC_INT(focusMode, "FocusMode", "Key, or the chord playing in the source", "", 0, 1, 1, false);
+			focusMode.intdesc.valuenames = FocusModeNames;
+			FMOD_DSP_DECLARE_PARAMDESC_INT(tonic, "Tonic", "The key's tonic, for Key focus", "", 0, 11, 0, false);
+			tonic.intdesc.valuenames = TonicNames;
+			FMOD_DSP_DECLARE_PARAMDESC_INT(scale, "Scale", "The key's scale, for Key focus", "", 0, 1, 0, false);
+			scale.intdesc.valuenames = ScaleNames;
+			FMOD_DSP_DECLARE_PARAMDESC_FLOAT(focusCents, "FocusCents", "Width kept round each pitch", "cents", 5.0f, 100.0f, 30.0f);
+			descs[PARAM_MULTIRES] = multires;
+			descs[PARAM_LOWCUT] = lowCut;
+			descs[PARAM_HIGHCUT] = highCut;
+			descs[PARAM_FOCUS] = focus;
+			descs[PARAM_FOCUSMODE] = focusMode;
+			descs[PARAM_TONIC] = tonic;
+			descs[PARAM_SCALE] = scale;
+			descs[PARAM_FOCUSCENTS] = focusCents;
 			// Linear mappings: Studio stores each float instance with a curve from the 0-1 control
 			// range to the parameter's range, and a linear one is just (0, min) to (1, max).
-			for (Param p : {PARAM_STRETCH, PARAM_WINDOW, PARAM_WIDTH, PARAM_POSITION, PARAM_GAIN})
+			for (Param p : {PARAM_STRETCH, PARAM_WINDOW, PARAM_WIDTH, PARAM_POSITION, PARAM_GAIN, PARAM_LOWCUT, PARAM_HIGHCUT, PARAM_FOCUS, PARAM_FOCUSCENTS})
 			{
 				descs[p].floatdesc.mapping_type = FMOD_DSP_PARAMETER_FLOAT_MAPPING_TYPE_LINEAR;
 			}
@@ -325,8 +438,8 @@ extern "C" STEMSTRETCH_EXPORT FMOD_DSP_DESCRIPTION* F_CALL FMODGetDSPDescription
 		}
 		std::memset(&desc, 0, sizeof(desc));
 		desc.pluginsdkversion = FMOD_PLUGIN_SDK_VERSION;
-		std::strncpy(desc.name, "StemStretch", sizeof(desc.name) - 1);
-		desc.version = 0x00000100; // 0.1.0 (spike)
+		std::snprintf(desc.name, sizeof(desc.name), "%s", "StemStretch");
+		desc.version = 0x00000200; // 0.2: multires, cuts, focus
 		desc.mode = FMOD_DSP_MODE_GENERATOR;
 		desc.inchannels = 0;
 		desc.outchannels = StretchEngine::OutChannels;
@@ -338,9 +451,11 @@ extern "C" STEMSTRETCH_EXPORT FMOD_DSP_DESCRIPTION* F_CALL FMODGetDSPDescription
 		desc.paramdesc = pointers;
 		desc.setparameterfloat = SetFloat;
 		desc.setparameterint = SetInt;
+		desc.setparameterbool = SetBool;
 		desc.setparameterdata = SetData;
 		desc.getparameterfloat = GetFloat;
 		desc.getparameterint = GetInt;
+		desc.getparameterbool = GetBool;
 		desc.getparameterdata = GetData;
 		built = true;
 	}
