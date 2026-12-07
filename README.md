@@ -4,20 +4,30 @@ An FMOD Studio plug-in instrument that runs a Paulstretch-style spectral stretch
 takes a short stem (embedded in the bank) and plays it slowed down by up to 100×, with no
 pre-rendered audio and no restarts.
 
-This is the **spike**. The engine is the classic single-window Paulstretch (random-phase STFT,
-Hann window, hop W/4) with StemStretch's stereo width control. The richer StemStretch engine
-(multi-resolution bands, harmonic focus) comes later.
+Version 0.2 has the same engine as the StemStretch app's offline renderer:
+
+- Paulstretch's random-phase STFT (Hann window, hop W/4).
+- StemStretch's stereo width.
+- Multi-resolution bands: three bands, each with its own window.
+- Low and high cut.
+- Harmonic focus on a key, or on the chords playing in the song.
+
+The harmonic/percussive split and key detection stay offline: StemStretch's **Export for FMOD**
+does them and writes the results into what it exports.
 
 ## Status
 
 | Goal | Result |
 | --- | --- |
-| Runs in FMOD as a generator (0 in, stereo out) | Yes. 120 s of output renders in about 1.7 s, so real time costs roughly 1–2% of one core per instance. |
-| Sounds like the StemStretch reference | Level matches the source to within 0.1 dB. Spectrum is within 2 dB of the Python reference below 12 kHz. Width 0 gives L/R correlation 0.72, the same as the reference. |
+| Runs in FMOD as a generator (0 in, stereo out) | Yes. Real time costs about 1–2% of one core per instance in classic mode and about 4% with multires (120 s renders in 5.2 s). A whole six-stem song takes about a quarter of one core. |
+| Sounds like the StemStretch reference | Yes, in classic, multires and key-focus modes. Level matches the source to within 0.1 dB, and the spectrum is within 2.2 dB of the Python reference below 12 kHz. Width 0 gives L/R correlation 0.72, the same as the reference. v0.2's classic mode is bit-identical to v0.1. |
+| Focus does what it should | Key focus on D major raised the energy within 15 cents of a pitch from 78% to 83%. The strongest pitch classes became the key's. Chord focus raised it to 85%. |
+| Compressed stems | IMA ADPCM WAV (4:1). The render correlates 0.9988 with the 16-bit PCM render, and the difference is 26 dB below the music. |
 | Stem carried in the bank via a Studio data parameter | Yes. The WAV is added as a `DataFile` asset and referenced from the instrument's **Source** parameter. |
 | Bank builds from the command line | Yes (`tools/make_test_project.ps1`). |
-| No restarts with loop regions or sustain points | Yes. Played from the bank for 40 s, the output matches `harness core` sample for sample (correlation 1.000, 0.0 dB) after 128 ms of start latency. |
-| Loads in Unreal (editor and packaged) | **Not yet run.** The plug-in loads in the same FMOD 2.04 runtime VP ships (the harness links VP's `fmod_vc` libs). The Unreal steps are below. They need a windowed run, which was deferred while the PC was in use. |
+| No restarts with loop regions or sustain points | Yes. Played from the bank for 40 s, the output matches `harness core` sample for sample after 128 ms of start latency: correlation 1.000 in all three bands (v0.2), and 0.0 dB (v0.1). |
+| Loads in Unreal (editor and packaged) | Yes, on VP branch `task/SS.1`, 2026-12-07. It loads into the editor's auditioning system and a packaged Development game's runtime system, and a looped event plays through it (about −23 dBFS). The package's smoke checks pass. |
+| StemStretch's Export for FMOD | Yes. A fresh Studio project built from the export compiles, and its six-stem event plays headless with each stem's settings. |
 
 ## Build
 
@@ -36,17 +46,19 @@ Outputs:
 ## Test harness
 
 ```text
-harness core   <plugin.dll> <source.wav> <out.wav> <seconds> [stretch] [width] [window]
+harness core   <plugin.dll> <source.wav> <out.wav> <seconds> [stretch] [width] [window] [Name=value ...]
 harness studio <plugin.dll> <bank dir> <event path> <out.wav> <seconds>
 ```
 
 Both commands render offline through FMOD's NRT wav writer:
 
-- `core` drives the DSP directly.
+- `core` drives the DSP directly. Any other parameter can be set by name, for example
+  `Multires=0`, `Focus=0.8` or `FocusMode=0 Tonic=2`.
 - `studio` loads the banks and plays an event.
 
-`tools/compare.py` renders the StemStretch Python reference and compares it with a render. It
-reports level, L/R correlation and third-octave spectra.
+`tools/compare.py` renders the StemStretch Python reference with the same settings and compares
+it with a render: level, L/R correlation and third-octave spectra. It takes `--multires`, and
+`--focus F --tonic N [--minor]`.
 
 `tools/make_test_project.ps1` scripts a Studio project from nothing:
 
@@ -60,16 +72,37 @@ reports level, L/R correlation and third-octave spectra.
 
 | # | Name | Range | Default | Notes |
 | --- | --- | --- | --- | --- |
-| 0 | Source | data | — | A WAV: 16/24/32-bit PCM or float, any rate (resampled), mono or stereo. |
+| 0 | Source | data | — | A WAV: 16/24/32-bit PCM, 32-bit float or IMA ADPCM, any rate (resampled), mono or stereo. It may carry chroma (see below). |
 | 1 | Stretch | 1–100 | 8 | Playback speed is 1/Stretch. |
-| 2 | Window | 0.02–4 s | 0.25 | Rounded up to a power of two in samples. |
+| 2 | Window | 0.02–4 s | 0.25 | Rounded up to a power of two in samples. Used only when Multires is off. |
 | 3 | Width | 0–1 | 1 | 0 = shared phase (narrow), 1 = independent phase per channel. |
 | 4 | Seed | 0–1000000 | 1 | Same seed, same output. |
 | 5 | Position | 0–36000 s | 0 | Read position in the source. Set it to resume where a stretch left off. |
 | 6 | Gain | −60 to +12 dB | 0 | |
+| 7 | Multires | bool | On | Three bands split at 220 Hz and 2.4 kHz (an octave-wide, power-complementary crossover). Windows of about 1.6, 0.6 and 0.2 s, each rounded to the nearest power of two. |
+| 8 | LowCut | 0–2000 Hz | 0 | 4th-order Butterworth magnitude; 0 = off. |
+| 9 | HighCut | 0–20000 Hz | 0 | 4th-order Butterworth magnitude; 0 = off. |
+| 10 | Focus | 0–1 | 0 | Pulls bins away from the pitch classes down, then restores each frame's power. Fades out above 5 kHz. |
+| 11 | FocusMode | Key / Chord | Chord | Chord follows the chroma at the read position. |
+| 12 | Tonic | C–B | C | For Key. |
+| 13 | Scale | Major / Minor | Major | For Key. |
+| 14 | FocusCents | 5–100 | 30 | Width kept round each pitch. |
 
 The order and names are identifiers that Studio stores in every project. Never reorder or rename
-them, only append.
+them, only append. An instance made for an older version has a prefix of the list.
+`studio/populate_test.js` and VP's `Tools/Audio/add_stemstretch_test.js` share one parameter
+list, and append whatever an existing instance lacks.
+
+**Chroma for chord focus.** A WAV may carry an `ssch` chunk:
+
+- u32 version (1)
+- f32 hop in seconds
+- u32 count
+- count × 12 f32 values
+
+StemStretch's export writes the whole song's chroma into every stem, so a stem's focus follows the
+song's chords, not only its own notes. Without the chunk, the plug-in measures the stem's own
+chroma when it loads.
 
 ## What Studio needs (learned the hard way)
 
@@ -87,6 +120,8 @@ them, only append.
 - **Data goes through a `DataFile` asset.** Putting an ArrayBuffer straight into the parameter's
   value doesn't persist. A `DataFile` whose `assetPath` is relative to the project's `Assets`
   folder does, set as the parameter's `referenceableData`.
+- **Keep `DataFile`s at the root of `Assets`.** A path in a subfolder (`Lounge/x.wav`) is dropped
+  when the project saves, and the build then fails with a conflicting-settings error.
 - **Each instrument instance embeds its own copy of the data.** Three events sharing one 11.5 MB
   stem gave a 34.5 MB bank. Use one instrument per stem (a single "Lounge" event with one track
   per stem, for example), not the same stem on many events. An `AudioFile` asset might be
@@ -95,33 +130,34 @@ them, only append.
 
 ## Using it in Unreal (VP)
 
-Not done yet. These steps come from the FMOD Unreal plug-in source (`FMODStudioModule.cpp`,
-`FMODStudio.Build.cs`):
+Done on VP branch `task/SS.1`; VP's `Audio/README.md` has the details.
 
-1. Copy `stemstretch.dll` to `Plugins/FMODStudio/Binaries/Win64/`.
+1. Copy `stemstretch.dll` to `Plugins/FMODStudio/Binaries/Win64/`. For Studio and bank builds,
+   also copy it and `stemstretch.plugin.js` to the Studio project's `Plugins/`.
 2. Add it to the FMOD settings in `Config/DefaultEngine.ini`:
    ```ini
    [/Script/FMODStudio.FMODSettings]
    +PluginFiles=stemstretch
    ```
-   The module loads every listed plug-in when it creates each Studio system. That covers the
-   editor's auditioning and editor systems and the game's runtime system.
-3. Packaging picks it up from the same list. `FMODStudio.Build.cs` reads `PluginFiles` and adds
-   each DLL as a runtime dependency, so it is staged beside `fmod.dll`.
-4. Check the log for `Loaded plugin stemstretch`. Commandlets and `-nosound` runs skip FMOD
-   entirely, so this needs a real (windowed) editor or game run.
+   The module loads every listed plug-in into each Studio system: the editor's auditioning and
+   editor systems, and the game's runtime system.
+3. Packaging picks it up from the same list. `FMODStudio.Build.cs` reads `PluginFiles` and stages
+   each DLL beside the FMOD libraries.
+4. The log shows `Loaded plugin stemstretch`. `-nosound` and commandlets skip FMOD entirely, but a
+   headless editor (`UnrealEditor-Cmd -nullrhi` without `-nosound`) does load it.
 
 ## Next steps
 
-1. **Unreal check:** do the four steps above in a VP task branch, auditioning in the editor and
-   then playing in a packaged build.
-2. **Compressed source:** decode Ogg Vorbis (stb_vorbis) so the embedded stem is about a tenth of
-   the size.
-3. **Full engine port:** add multi-resolution bands and harmonic focus. HPSS and key detection
-   stay offline in StemStretch and ship as per-stem settings.
-4. **StemStretch "Export for FMOD":** have the app write each kept stem (trimmed, as Ogg) plus its
-   settings, ready to drop into Studio.
-5. **VP integration:**
-   - A Lounge bank with one track per stem.
+1. **Bank size.** ADPCM is 4:1, but a 3½-minute song's six stems still make a 122 MB bank. Options:
+   - Export only the stems a scene keeps.
+   - Trim each stem to the passage that's wanted.
+   - Downsample: the stretch smears the top end anyway, so 32 kHz is likely inaudible.
+   - Decode Vorbis in the plug-in, about 10:1. This needs stb_vorbis or FMOD's own decoder; both
+     were left out of this headless run.
+2. **VP integration:**
+   - A Lounge bank with the chosen song's stems.
    - An `Area` parameter for the mix per location.
-   - Position driven from the game clock, so music resumes where it was instead of restarting.
+   - Position driven from the game clock, so the music resumes where it was instead of
+     restarting.
+3. **Studio deck check.** The `.plugin.js` layout (dials, Multires button, drop-downs) hasn't been
+   seen in Studio's GUI yet. Headless builds don't draw it.
