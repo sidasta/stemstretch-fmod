@@ -4,7 +4,8 @@ An FMOD Studio plug-in instrument that runs a Paulstretch-style spectral stretch
 takes a short stem (embedded in the bank) and plays it slowed down by up to 100×, with no
 pre-rendered audio and no restarts.
 
-Version 0.3 has the same engine as the StemStretch app's offline renderer, and reads Ogg Vorbis stems:
+Version 0.4 has the same engine as the [StemStretch](https://github.com/sidasta/StemStretch) app's offline
+renderer, reads Ogg Vorbis stems, and renders ahead on a worker thread so the mixer never waits on it:
 
 - Paulstretch's random-phase STFT (Hann window, hop W/4).
 - StemStretch's stereo width.
@@ -13,6 +14,9 @@ Version 0.3 has the same engine as the StemStretch app's offline renderer, and r
 - Harmonic focus on a key, or on the chords playing in the song.
 - Ogg Vorbis sources, kept compressed in memory and decoded a block at a time round the read
   position (stb_vorbis, public domain, in `third_party/`).
+
+"VP" below is the Unreal Engine game this was built for; its FMOD Unreal plug-in supplies the FMOD headers
+and libraries in the build command.
 
 The harmonic/percussive split and key detection stay offline: StemStretch's **Export for FMOD**
 does them and writes the results into what it exports.
