@@ -1,5 +1,9 @@
-// Source audio for the stretch: decoded once from the bytes FMOD hands the plug-in.
-// Reads RIFF WAV: PCM 16/24/32-bit, 32-bit float, or IMA ADPCM (format 0x11, 4:1 against 16-bit;
+// Source audio for the stretch, from the bytes FMOD hands the plug-in (DecodeSource). Three forms:
+// - Ogg Vorbis ("OggS..."): kept compressed and decoded on demand round the read position
+//   (VorbisStream), so a long stem costs about its compressed size in memory.
+// - A StemStretch stem ("RIFF....SSTM"): an "ogg " chunk holding Ogg Vorbis plus an optional
+//   "ssch" chunk; what StemStretch's Export for FMOD writes.
+// - RIFF WAV, decoded in full to floats when it loads: PCM 16/24/32-bit, 32-bit float, or IMA ADPCM (format 0x11, 4:1 against 16-bit;
 // the stretch smears its quantisation noise into the texture, so it costs nothing audible), any
 // channel count. An optional "ssch" chunk carries chroma for chord focus (StemStretch's export
 // writes the whole song's, so a stem's focus follows the song's chords, not only its own notes):
@@ -8,17 +12,21 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace stemstretch
 {
+	class VorbisStream;
+
 	struct SourceAudio
 	{
 		int channels = 0;
 		int sampleRate = 0;
 		long long frames = 0;
-		std::vector<float> samples; // interleaved
+		std::vector<float> samples; // interleaved; empty for Vorbis
+		std::shared_ptr<VorbisStream> vorbis; // set for Vorbis (frames and sampleRate are then the engine's, after Resample)
 		std::vector<unsigned char> raw; // the bytes as given, for getparameterdata
 		std::vector<float> chroma;       // 12 per chromaHop frames, for chord focus (ComputeChroma)
 		int chromaHop = 0;               // source frames per chroma value (set once the rate is final)
@@ -28,10 +36,37 @@ namespace stemstretch
 		{
 			return samples[(size_t)frame * channels + channel];
 		}
+
+		// Copies `count` frames of one channel starting at `start`, wrapping round the end (the
+		// source loops). For Vorbis this decodes as needed, so it is not const in effect: call it
+		// from one thread at a time.
+		void Read(long long start, int count, int channel, float* dst) const;
 	};
+
+	// Fills `out` from the bytes (which must outlive it: Vorbis decodes from them in place).
+	bool DecodeSource(const unsigned char* data, size_t size, SourceAudio& out, std::string& error);
 
 	inline uint32_t ReadU32(const unsigned char* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
 	inline uint16_t ReadU16(const unsigned char* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+	// An "ssch" chunk's body: u32 version (1), f32 hop seconds, u32 count, count * 12 f32.
+	inline void ParseChroma(const unsigned char* body, size_t chunkSize, size_t avail, SourceAudio& out)
+	{
+		if (chunkSize < 12 || avail < 12 || ReadU32(body) != 1)
+		{
+			return;
+		}
+		float hop;
+		std::memcpy(&hop, body + 4, 4);
+		const uint32_t count = ReadU32(body + 8);
+		const size_t bytes = (size_t)count * 12 * 4;
+		if (hop > 0.0f && count > 0 && 12 + bytes <= chunkSize && 12 + bytes <= avail)
+		{
+			out.chroma.resize((size_t)count * 12);
+			std::memcpy(out.chroma.data(), body + 12, bytes);
+			out.chromaHopSeconds = hop;
+		}
+	}
 
 	// IMA/DVI ADPCM as Microsoft's WAV format 0x11 lays it out: each block starts with one 4-byte
 	// header per channel (the first sample as int16, the step index, a reserved byte), then the
@@ -144,18 +179,9 @@ namespace stemstretch
 					format = ReadU16(body + 24); // WAVE_FORMAT_EXTENSIBLE: the sub-format's first two bytes
 				}
 			}
-			else if (std::memcmp(data + pos, "ssch", 4) == 0 && chunkSize >= 12 && avail >= 12 && ReadU32(body) == 1)
+			else if (std::memcmp(data + pos, "ssch", 4) == 0)
 			{
-				float hop;
-				std::memcpy(&hop, body + 4, 4);
-				const uint32_t count = ReadU32(body + 8);
-				const size_t bytes = (size_t)count * 12 * 4;
-				if (hop > 0.0f && count > 0 && 12 + bytes <= chunkSize && 12 + bytes <= avail)
-				{
-					out.chroma.resize((size_t)count * 12);
-					std::memcpy(out.chroma.data(), body + 12, bytes);
-					out.chromaHopSeconds = hop;
-				}
+				ParseChroma(body, chunkSize, avail, out);
 			}
 			else if (std::memcmp(data + pos, "fact", 4) == 0 && chunkSize >= 4 && avail >= 4)
 			{
@@ -226,6 +252,13 @@ namespace stemstretch
 	// Linear-interpolation resample in place (the spike's way of matching the mixer rate).
 	inline void Resample(SourceAudio& audio, int rate)
 	{
+		if (audio.vorbis)
+		{
+			// Vorbis resamples as it reads (SourceAudio::Read); only the engine-rate length changes.
+			audio.frames = (long long)((double)audio.frames * rate / audio.sampleRate);
+			audio.sampleRate = rate;
+			return;
+		}
 		if (audio.sampleRate == rate || audio.frames == 0)
 		{
 			return;

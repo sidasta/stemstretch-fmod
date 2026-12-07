@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(stemstretch_fmod CXX)
+project(stemstretch_fmod C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,7 +18,14 @@ if(NOT FMOD_API_DIR)
 	message(FATAL_ERROR "Set FMOD_API_DIR to the folder with fmod_dsp.h (e.g. the UE plug-in's Source/FMODStudio/Public/FMOD)")
 endif()
 
-add_library(stemstretch SHARED src/plugin.cpp src/stretch_engine.cpp)
+# stb_vorbis (public domain, third_party/stb_vorbis): the Ogg Vorbis decoder, compiled as C on
+# its own with its warnings off.
+set(STB_VORBIS third_party/stb_vorbis/stb_vorbis.c)
+set_source_files_properties(${STB_VORBIS} PROPERTIES
+	COMPILE_DEFINITIONS "STB_VORBIS_NO_STDIO;STB_VORBIS_NO_PUSHDATA_API"
+	COMPILE_OPTIONS "$<$<C_COMPILER_ID:MSVC>:/W0>")
+
+add_library(stemstretch SHARED src/plugin.cpp src/stretch_engine.cpp src/source_audio.cpp src/vorbis_stream.cpp ${STB_VORBIS})
 target_include_directories(stemstretch PRIVATE src ${FMOD_API_DIR})
 set_target_properties(stemstretch PROPERTIES PREFIX "")
 

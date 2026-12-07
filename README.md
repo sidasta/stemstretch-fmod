@@ -4,13 +4,15 @@ An FMOD Studio plug-in instrument that runs a Paulstretch-style spectral stretch
 takes a short stem (embedded in the bank) and plays it slowed down by up to 100×, with no
 pre-rendered audio and no restarts.
 
-Version 0.2 has the same engine as the StemStretch app's offline renderer:
+Version 0.3 has the same engine as the StemStretch app's offline renderer, and reads Ogg Vorbis stems:
 
 - Paulstretch's random-phase STFT (Hann window, hop W/4).
 - StemStretch's stereo width.
 - Multi-resolution bands: three bands, each with its own window.
 - Low and high cut.
 - Harmonic focus on a key, or on the chords playing in the song.
+- Ogg Vorbis sources, kept compressed in memory and decoded a block at a time round the read
+  position (stb_vorbis, public domain, in `third_party/`).
 
 The harmonic/percussive split and key detection stay offline: StemStretch's **Export for FMOD**
 does them and writes the results into what it exports.
@@ -22,7 +24,7 @@ does them and writes the results into what it exports.
 | Runs in FMOD as a generator (0 in, stereo out) | Yes. Real time costs about 1–2% of one core per instance in classic mode and about 4% with multires (120 s renders in 5.2 s). A whole six-stem song takes about a quarter of one core. |
 | Sounds like the StemStretch reference | Yes, in classic, multires and key-focus modes. Level matches the source to within 0.1 dB, and the spectrum is within 2.2 dB of the Python reference below 12 kHz. Width 0 gives L/R correlation 0.72, the same as the reference. v0.2's classic mode is bit-identical to v0.1. |
 | Focus does what it should | Key focus on D major raised the energy within 15 cents of a pitch from 78% to 83%. The strongest pitch classes became the key's. Chord focus raised it to 85%. |
-| Compressed stems | IMA ADPCM WAV (4:1). The render correlates 0.9988 with the 16-bit PCM render, and the difference is 26 dB below the music. |
+| Compressed stems | Ogg Vorbis (v0.3). A whole six-stem song's bank went from 120.6 MB (ADPCM) to 16.8 MB. Stretched output differs from the lossless stem's by about 35 dB (correlation 0.9999), at 48 and 44.1 kHz and past the loop point. Memory for a 7-minute stem is 32 MB, against 322 MB for WAV, and the whole song plays in 94 MB. CPU is unchanged. IMA ADPCM WAV (4:1, 26 dB) still works. |
 | Stem carried in the bank via a Studio data parameter | Yes. The WAV is added as a `DataFile` asset and referenced from the instrument's **Source** parameter. |
 | Bank builds from the command line | Yes (`tools/make_test_project.ps1`). |
 | No restarts with loop regions or sustain points | Yes. Played from the bank for 40 s, the output matches `harness core` sample for sample after 128 ms of start latency: correlation 1.000 in all three bands (v0.2), and 0.0 dB (v0.1). |
@@ -72,7 +74,7 @@ it with a render: level, L/R correlation and third-octave spectra. It takes `--m
 
 | # | Name | Range | Default | Notes |
 | --- | --- | --- | --- | --- |
-| 0 | Source | data | — | A WAV: 16/24/32-bit PCM, 32-bit float or IMA ADPCM, any rate (resampled), mono or stereo. It may carry chroma (see below). |
+| 0 | Source | data | — | Ogg Vorbis; a `.sstem` (StemStretch's export: Ogg Vorbis plus chroma); or a WAV (16/24/32-bit PCM, 32-bit float or IMA ADPCM). Any rate (resampled), mono or stereo. WAV is decoded in full when it loads; Vorbis is decoded as it plays. |
 | 1 | Stretch | 1–100 | 8 | Playback speed is 1/Stretch. |
 | 2 | Window | 0.02–4 s | 0.25 | Rounded up to a power of two in samples. Used only when Multires is off. |
 | 3 | Width | 0–1 | 1 | 0 = shared phase (narrow), 1 = independent phase per channel. |
@@ -93,7 +95,8 @@ them, only append. An instance made for an older version has a prefix of the lis
 `studio/populate_test.js` and VP's `Tools/Audio/add_stemstretch_test.js` share one parameter
 list, and append whatever an existing instance lacks.
 
-**Chroma for chord focus.** A WAV may carry an `ssch` chunk:
+**Chroma for chord focus.** A WAV may carry an `ssch` chunk, and so may a `.sstem`, which is a
+RIFF file of form `SSTM` holding an `ogg ` chunk (the Ogg Vorbis stream) and the `ssch` chunk:
 
 - u32 version (1)
 - f32 hop in seconds
@@ -148,12 +151,13 @@ Done on VP branch `task/SS.1`; VP's `Audio/README.md` has the details.
 
 ## Next steps
 
-1. **Bank size.** ADPCM is 4:1, but a 3½-minute song's six stems still make a 122 MB bank. Options:
+1. **Bank size, further.** Vorbis took a six-stem song to 16.8 MB. Beyond that:
+   - Mono for stems that don't need their panning (about half again).
    - Export only the stems a scene keeps.
    - Trim each stem to the passage that's wanted.
-   - Downsample: the stretch smears the top end anyway, so 32 kHz is likely inaudible.
-   - Decode Vorbis in the plug-in, about 10:1. This needs stb_vorbis or FMOD's own decoder; both
-     were left out of this headless run.
+   A `Position` jump decodes a new window's worth of blocks in the mixer (up to about 17 blocks
+   of 4096 frames); that is fine for occasional jumps, but should be checked if the game jumps
+   often.
 2. **VP integration:**
    - A Lounge bank with the chosen song's stems.
    - An `Area` parameter for the mix per location.

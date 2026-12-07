@@ -133,6 +133,7 @@ namespace stemstretch
 		Fft fft;
 		std::vector<std::complex<float>> spectrum[OutChannels];
 		std::vector<float> magnitude[OutChannels];
+		std::vector<float> slice;         // size: one channel of the source under the window
 		std::vector<float> accum;         // (size + hop) * OutChannels, interleaved
 		int ready = 0;                    // finished samples at the front of accum
 		int readyOffset = 0;              // how many of those have been handed out
@@ -166,21 +167,22 @@ namespace stemstretch
 		const long long count = (audio.frames + hop - 1) / hop;
 		audio.chroma.assign((size_t)count * 12, 0.0f);
 		audio.chromaHop = hop;
+		std::vector<float> mono(n), channel(n);
 		for (long long k = 0; k < count; ++k)
 		{
 			const long long start = k * hop - n / 2;
+			std::fill(mono.begin(), mono.end(), 0.0f);
+			for (int c = 0; c < audio.channels; ++c)
+			{
+				audio.Read(start, n, c, channel.data()); // wraps at the ends, as the stretch does
+				for (int i = 0; i < n; ++i)
+				{
+					mono[i] += channel[i];
+				}
+			}
 			for (int i = 0; i < n; ++i)
 			{
-				const long long idx = start + i;
-				float v = 0.0f;
-				if (idx >= 0 && idx < audio.frames)
-				{
-					for (int c = 0; c < audio.channels; ++c)
-					{
-						v += audio.At(idx, c);
-					}
-				}
-				s[i] = std::complex<float>(v * window[i], 0.0f);
+				s[i] = std::complex<float>(mono[i] * window[i], 0.0f);
 			}
 			fft.Transform(s.data(), false);
 			float* out = &audio.chroma[(size_t)k * 12];
@@ -341,6 +343,7 @@ namespace stemstretch
 				band->spectrum[c].assign(n, {});
 				band->magnitude[c].assign(n / 2 + 1, 0.0f);
 			}
+			band->slice.assign(n, 0.0f);
 			band->accum.assign((size_t)(n + band->hop) * OutChannels, 0.0f);
 			maxHalf = std::max(maxHalf, n / 2);
 			bands.push_back(std::move(band));
@@ -383,14 +386,10 @@ namespace stemstretch
 		{
 			const int sc = std::min(c, srcChannels - 1);
 			std::complex<float>* s = band.spectrum[c].data();
+			source->Read(start, n, sc, band.slice.data());
 			for (int i = 0; i < n; ++i)
 			{
-				long long idx = (start + i) % length;
-				if (idx < 0)
-				{
-					idx += length;
-				}
-				s[i] = std::complex<float>(source->At(idx, sc) * band.window[i], 0.0f);
+				s[i] = std::complex<float>(band.slice[i] * band.window[i], 0.0f);
 			}
 			band.fft.Transform(s, false);
 			for (int b = 0; b <= half; ++b)

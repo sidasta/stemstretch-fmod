@@ -1,7 +1,7 @@
 // StemStretch as an FMOD plug-in instrument (a generator DSP, FMOD 2.04 plug-in SDK).
 //
 // Parameters (names are identifiers in FMOD Studio projects: never rename them):
-//   Source    data   the stem to stretch (the spike reads WAV); dropped onto the instrument in Studio
+//   Source    data   the stem to stretch (Ogg Vorbis, a StemStretch .sstem, or WAV); dropped onto the instrument in Studio
 //   Stretch   float  output length / input length
 //   Window    float  analysis window, seconds
 //   Width     float  0 = coherent stereo, 1 = classic Paulstretch (independent channels)
@@ -24,6 +24,7 @@
 // start of the next process call; the one it replaces is freed by the next data call or on release.
 
 #include "stretch_engine.h"
+#include "vorbis_stream.h"
 
 #include <fmod.h>
 #include <fmod_dsp.h>
@@ -325,8 +326,10 @@ namespace
 			return FMOD_OK;
 		}
 		SourceAudio* audio = new SourceAudio();
+		// Keep the bytes first: a Vorbis source decodes from them in place for as long as it plays.
+		audio->raw.assign(static_cast<unsigned char*>(data), static_cast<unsigned char*>(data) + length);
 		std::string error;
-		if (!stemstretch::DecodeWav(static_cast<const unsigned char*>(data), length, *audio, error))
+		if (!stemstretch::DecodeSource(audio->raw.data(), audio->raw.size(), *audio, error))
 		{
 			FMOD_DSP_LOG(state, FMOD_DEBUG_LEVEL_ERROR, "StemStretch::SetData", "Source rejected: %s", error.c_str());
 			delete audio;
@@ -341,7 +344,14 @@ namespace
 		{
 			audio->chromaHop = (int)std::lround(audio->chromaHopSeconds * audio->sampleRate);
 		}
-		audio->raw.assign(static_cast<unsigned char*>(data), static_cast<unsigned char*>(data) + length);
+		if (audio->vorbis)
+		{
+			// Decode the start and the end now, on this thread, not in the mixer: the first frames'
+			// windows reach back round the loop to the end (the longest window is about 1.4 s).
+			const long long reach = (long long)(audio->vorbis->SampleRate() * 3.0);
+			audio->vorbis->Prewarm(0, reach);
+			audio->vorbis->Prewarm(audio->vorbis->Frames() - reach, reach);
+		}
 		delete inst->pending.exchange(audio);
 		return FMOD_OK;
 	}
@@ -387,7 +397,7 @@ namespace
 		static bool built = false;
 		if (!built)
 		{
-			FMOD_DSP_DECLARE_PARAMDESC_DATA(source, "Source", "The stem to stretch (WAV)", FMOD_DSP_PARAMETER_DATA_TYPE_USER);
+			FMOD_DSP_DECLARE_PARAMDESC_DATA(source, "Source", "The stem to stretch (Ogg Vorbis, .sstem or WAV)", FMOD_DSP_PARAMETER_DATA_TYPE_USER);
 			FMOD_DSP_DECLARE_PARAMDESC_FLOAT(stretch, "Stretch", "Output length / input length", "x", 1.0f, 100.0f, 8.0f);
 			FMOD_DSP_DECLARE_PARAMDESC_FLOAT(window, "Window", "Analysis window", "s", 0.02f, 4.0f, 0.25f);
 			FMOD_DSP_DECLARE_PARAMDESC_FLOAT(width, "Width", "0 = coherent stereo, 1 = independent channels", "", 0.0f, 1.0f, 1.0f);
@@ -447,7 +457,7 @@ extern "C" STEMSTRETCH_EXPORT FMOD_DSP_DESCRIPTION* F_CALL FMODGetDSPDescription
 		std::memset(&desc, 0, sizeof(desc));
 		desc.pluginsdkversion = FMOD_PLUGIN_SDK_VERSION;
 		std::snprintf(desc.name, sizeof(desc.name), "%s", "StemStretch");
-		desc.version = 0x00000200; // 0.2: multires, cuts, focus
+		desc.version = 0x00000300; // 0.3: Ogg Vorbis sources, decoded as they play
 		desc.mode = FMOD_DSP_MODE_GENERATOR;
 		desc.inchannels = 0;
 		desc.outchannels = StretchEngine::OutChannels;

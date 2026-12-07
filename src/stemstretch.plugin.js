@@ -24,7 +24,7 @@ studio.plugins.registerPluginDescription("StemStretch", {
 		layout: studio.ui.layoutType.HBoxLayout,
 		spacing: 12,
 		items: [
-			{ deckWidgetType: studio.ui.deckWidgetType.DataDrop, binding: "Source", fileNameFilters: "*.wav", minimumWidth: 160 },
+			{ deckWidgetType: studio.ui.deckWidgetType.DataDrop, binding: "Source", fileNameFilters: "*.ogg *.sstem *.wav", minimumWidth: 160 },
 			{
 				deckWidgetType: studio.ui.deckWidgetType.Layout,
 				layout: studio.ui.layoutType.VBoxLayout,
