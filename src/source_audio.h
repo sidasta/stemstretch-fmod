@@ -1,7 +1,9 @@
 // Source audio for the stretch: decoded once from the bytes FMOD hands the plug-in.
 // Reads RIFF WAV: PCM 16/24/32-bit, 32-bit float, or IMA ADPCM (format 0x11, 4:1 against 16-bit;
 // the stretch smears its quantisation noise into the texture, so it costs nothing audible), any
-// channel count.
+// channel count. An optional "ssch" chunk carries chroma for chord focus (StemStretch's export
+// writes the whole song's, so a stem's focus follows the song's chords, not only its own notes):
+//   u32 version (1), f32 hop seconds, u32 count, then count * 12 f32 values.
 #pragma once
 
 #include <cstdint>
@@ -19,7 +21,8 @@ namespace stemstretch
 		std::vector<float> samples; // interleaved
 		std::vector<unsigned char> raw; // the bytes as given, for getparameterdata
 		std::vector<float> chroma;       // 12 per chromaHop frames, for chord focus (ComputeChroma)
-		int chromaHop = 0;
+		int chromaHop = 0;               // source frames per chroma value (set once the rate is final)
+		double chromaHopSeconds = 0.0;   // from an ssch chunk; 0 if the file had none
 
 		float At(long long frame, int channel) const
 		{
@@ -139,6 +142,19 @@ namespace stemstretch
 				if (format == 0xFFFE && chunkSize >= 26 && avail >= 26)
 				{
 					format = ReadU16(body + 24); // WAVE_FORMAT_EXTENSIBLE: the sub-format's first two bytes
+				}
+			}
+			else if (std::memcmp(data + pos, "ssch", 4) == 0 && chunkSize >= 12 && avail >= 12 && ReadU32(body) == 1)
+			{
+				float hop;
+				std::memcpy(&hop, body + 4, 4);
+				const uint32_t count = ReadU32(body + 8);
+				const size_t bytes = (size_t)count * 12 * 4;
+				if (hop > 0.0f && count > 0 && 12 + bytes <= chunkSize && 12 + bytes <= avail)
+				{
+					out.chroma.resize((size_t)count * 12);
+					std::memcpy(out.chroma.data(), body + 12, bytes);
+					out.chromaHopSeconds = hop;
 				}
 			}
 			else if (std::memcmp(data + pos, "fact", 4) == 0 && chunkSize >= 4 && avail >= 4)

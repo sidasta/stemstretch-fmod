@@ -29,6 +29,7 @@
 #include <fmod_dsp.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -332,7 +333,14 @@ namespace
 			return FMOD_ERR_FORMAT;
 		}
 		stemstretch::Resample(*audio, inst->engine.SampleRate());
-		stemstretch::ComputeChroma(*audio);
+		if (audio->chroma.empty())
+		{
+			stemstretch::ComputeChroma(*audio);
+		}
+		else
+		{
+			audio->chromaHop = (int)std::lround(audio->chromaHopSeconds * audio->sampleRate);
+		}
 		audio->raw.assign(static_cast<unsigned char*>(data), static_cast<unsigned char*>(data) + length);
 		delete inst->pending.exchange(audio);
 		return FMOD_OK;
