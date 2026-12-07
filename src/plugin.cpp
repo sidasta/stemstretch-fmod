@@ -19,9 +19,17 @@
 //
 // New parameters only ever go on the end: Studio stores instances by index.
 //
-// Threading: FMOD calls setparameterdata from the API/loading thread and process from the
-// mixer thread. A new source is published through an atomic pointer and picked up at the
-// start of the next process call; the one it replaces is freed by the next data call or on release.
+// Threading: each instance has a worker thread that owns the stretch engine and renders about
+// a quarter of a second ahead into a ring buffer; the mixer's process call only copies from it.
+// A frame of a big window (a 2 s window is a 131072-point FFT) costs ~20 ms, a whole mix block,
+// and in the mixer it came out as a dropout once per hop. Parameters are atomics the worker reads
+// for each chunk, so changes are heard after the lead. A new source, a reset or a position jump is
+// applied by the worker, which then flushes what it had rendered ahead (the mixer skips to the
+// flush point). FMOD calls setparameterdata from the API/loading thread: a new source is
+// published through an atomic pointer; the one it replaces is freed by the next data call or on
+// release. The worker starts at the first process call, so it renders with the settings the
+// instrument starts with (the first block or two are silent). When the mixer runs faster than real time (non-real-time output, such as a bounce or
+// the test harness), process waits for the worker instead of playing silence.
 
 #include "stretch_engine.h"
 #include "vorbis_stream.h"
@@ -29,12 +37,24 @@
 #include <fmod.h>
 #include <fmod_dsp.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 #ifdef _WIN32
 #define STEMSTRETCH_EXPORT __declspec(dllexport)
@@ -68,9 +88,14 @@ namespace
 		PARAM_COUNT
 	};
 
+	constexpr int OutCh = StretchEngine::OutChannels;
+	constexpr uint64_t RingFrames = 1 << 15;  // power of two
+	constexpr uint64_t ChunkFrames = 256;     // the worker renders this much at a time
+	constexpr double LeadSeconds = 0.25;      // how far ahead the worker keeps the ring
+
 	struct Instance
 	{
-		StretchEngine engine;
+		StretchEngine engine; // the worker's alone once it runs
 		std::atomic<SourceAudio*> pending{nullptr};
 		std::atomic<SourceAudio*> retired{nullptr};
 		SourceAudio* current = nullptr;
@@ -82,7 +107,29 @@ namespace
 		std::atomic<double> position{0.0};
 		std::atomic<bool> resetRequested{false};
 		std::mutex dataLock; // serialises data calls with each other (never taken by the mixer)
+
+		// Ring buffer (interleaved stereo). Counters only grow; index = counter % RingFrames.
+		std::vector<float> ring = std::vector<float>(RingFrames * OutCh, 0.0f);
+		std::atomic<uint64_t> written{0};  // worker
+		std::atomic<uint64_t> consumed{0}; // mixer
+		std::atomic<uint64_t> flushTo{0};  // worker: everything before this is stale
+		uint64_t leadFrames = 12000;
+
+		std::thread worker;
+		std::atomic<bool> started{false}; // set by the first process call: the settings are in by then
+		std::atomic<bool> quit{false};
+		std::mutex wakeLock;
+		std::condition_variable wake;
+
+		// Mixer-thread only: is the mixer running faster than real time?
+		std::chrono::steady_clock::time_point lastProcess{};
+		int fastCalls = 0;
 	};
+
+	void Wake(Instance* inst)
+	{
+		inst->wake.notify_one();
+	}
 
 	Instance* Get(FMOD_DSP_STATE* state)
 	{
@@ -94,6 +141,80 @@ namespace
 		delete slot.exchange(nullptr);
 	}
 
+	void ApplyParams(Instance* inst)
+	{
+		StretchParams p;
+		p.stretch = inst->stretch;
+		p.window = inst->window;
+		p.width = inst->width;
+		p.seed = inst->seed;
+		p.gainDb = inst->gainDb;
+		p.multires = inst->multires;
+		p.lowCut = inst->lowCut;
+		p.highCut = inst->highCut;
+		p.focus = inst->focus;
+		p.focusMode = inst->focusMode == 0 ? stemstretch::FocusMode::Key : stemstretch::FocusMode::Chord;
+		p.tonic = inst->tonic;
+		p.scale = inst->scale;
+		p.focusCents = inst->focusCents;
+		inst->engine.SetParams(p);
+	}
+
+	void WorkerLoop(Instance* inst)
+	{
+#ifdef _WIN32
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
+		std::vector<float> chunk(ChunkFrames * OutCh);
+		while (!inst->quit.load())
+		{
+			bool flush = false;
+			if (SourceAudio* fresh = inst->pending.exchange(nullptr))
+			{
+				inst->engine.SetSource(fresh);
+				if (SourceAudio* old = inst->retired.exchange(inst->current))
+				{
+					delete old; // only if the data thread hasn't collected the previous one yet
+				}
+				inst->current = fresh;
+				flush = true;
+			}
+			if (inst->resetRequested.exchange(false))
+			{
+				inst->engine.Reset();
+				flush = true;
+			}
+			const double jump = inst->requestedPosition.exchange(-1.0);
+			if (jump >= 0.0)
+			{
+				inst->engine.SetPositionSeconds(jump);
+				flush = true;
+			}
+			const uint64_t w = inst->written.load(std::memory_order_relaxed);
+			if (flush)
+			{
+				inst->flushTo.store(w, std::memory_order_release);
+			}
+			const uint64_t r = std::max(inst->consumed.load(std::memory_order_acquire), inst->flushTo.load(std::memory_order_relaxed));
+			if (inst->started.load(std::memory_order_acquire) && w - r + ChunkFrames <= inst->leadFrames)
+			{
+				ApplyParams(inst);
+				inst->engine.Render(chunk.data(), (unsigned int)ChunkFrames);
+				for (uint64_t i = 0; i < ChunkFrames; ++i)
+				{
+					float* f = &inst->ring[((w + i) & (RingFrames - 1)) * OutCh];
+					f[0] = chunk[i * OutCh];
+					f[1] = chunk[i * OutCh + 1];
+				}
+				inst->written.store(w + ChunkFrames, std::memory_order_release);
+				inst->position = inst->engine.PositionSeconds();
+				continue;
+			}
+			std::unique_lock<std::mutex> lock(inst->wakeLock);
+			inst->wake.wait_for(lock, std::chrono::milliseconds(3));
+		}
+	}
+
 	FMOD_RESULT F_CALL Create(FMOD_DSP_STATE* state)
 	{
 		Instance* inst = new Instance();
@@ -101,13 +222,21 @@ namespace
 		int rate = 48000;
 		FMOD_DSP_GETSAMPLERATE(state, &rate);
 		inst->engine.SetSampleRate(rate);
+		inst->leadFrames = std::min<uint64_t>(RingFrames / 2, (uint64_t)(LeadSeconds * rate));
 		FMOD_DSP_SETOUTPUTFORMAT(state, StretchEngine::OutChannels, FMOD_SPEAKERMODE_STEREO);
+		inst->worker = std::thread(WorkerLoop, inst);
 		return FMOD_OK;
 	}
 
 	FMOD_RESULT F_CALL Release(FMOD_DSP_STATE* state)
 	{
 		Instance* inst = Get(state);
+		inst->quit = true;
+		Wake(inst);
+		if (inst->worker.joinable())
+		{
+			inst->worker.join();
+		}
 		FreeSource(inst->pending);
 		FreeSource(inst->retired);
 		delete inst->current;
@@ -124,60 +253,66 @@ namespace
 	FMOD_RESULT F_CALL Process(FMOD_DSP_STATE* state, unsigned int length, const FMOD_DSP_BUFFER* /*in*/, const FMOD_DSP_BUFFER* out)
 	{
 		Instance* inst = Get(state);
-		if (SourceAudio* fresh = inst->pending.exchange(nullptr))
-		{
-			if (SourceAudio* old = inst->retired.exchange(inst->current))
-			{
-				delete old; // only if the data thread hasn't collected the previous one yet
-			}
-			inst->current = fresh;
-			inst->engine.SetSource(fresh);
-		}
-		if (inst->resetRequested.exchange(false))
-		{
-			inst->engine.Reset();
-		}
-		const double jump = inst->requestedPosition.exchange(-1.0);
-		if (jump >= 0.0)
-		{
-			inst->engine.SetPositionSeconds(jump);
-		}
-		StretchParams p;
-		p.stretch = inst->stretch;
-		p.window = inst->window;
-		p.width = inst->width;
-		p.seed = inst->seed;
-		p.gainDb = inst->gainDb;
-		p.multires = inst->multires;
-		p.lowCut = inst->lowCut;
-		p.highCut = inst->highCut;
-		p.focus = inst->focus;
-		p.focusMode = inst->focusMode == 0 ? stemstretch::FocusMode::Key : stemstretch::FocusMode::Chord;
-		p.tonic = inst->tonic;
-		p.scale = inst->scale;
-		p.focusCents = inst->focusCents;
-		inst->engine.SetParams(p);
+		const int rate = inst->engine.SampleRate();
 
-		if (out->numchannels == StretchEngine::OutChannels)
+		// Non-real-time output calls process back to back; a real-time mixer only does that for a
+		// few blocks while it fills its output buffers.
+		const auto now = std::chrono::steady_clock::now();
+		const double since = std::chrono::duration<double>(now - inst->lastProcess).count();
+		const double blockSeconds = rate > 0 ? (double)length / rate : 0.0;
+		inst->fastCalls = since < blockSeconds * 0.25 ? std::min(inst->fastCalls + 1, 64) : std::max(inst->fastCalls - 8, 0);
+		inst->lastProcess = now;
+		const bool nonRealTime = inst->fastCalls >= 16;
+
+		if (!inst->started.exchange(true, std::memory_order_acq_rel))
 		{
-			inst->engine.Render(out->buffer, length);
+			Wake(inst);
 		}
-		else
+
+		uint64_t r = std::max(inst->consumed.load(std::memory_order_relaxed), inst->flushTo.load(std::memory_order_acquire));
+		uint64_t w = inst->written.load(std::memory_order_acquire);
+		if (nonRealTime && w - r < length)
 		{
-			// Unexpected layout: render stereo and fold into what the mixer gave us.
-			static thread_local std::vector<float> scratch;
-			scratch.resize((size_t)length * StretchEngine::OutChannels);
-			inst->engine.Render(scratch.data(), length);
-			for (unsigned int i = 0; i < length; ++i)
+			const auto giveUp = now + std::chrono::seconds(5);
+			Wake(inst);
+			while (w - r < length && !inst->quit && std::chrono::steady_clock::now() < giveUp)
 			{
-				const float l = scratch[i * 2], r = scratch[i * 2 + 1];
-				for (int c = 0; c < out->numchannels; ++c)
+				std::this_thread::yield();
+				r = std::max(r, inst->flushTo.load(std::memory_order_acquire));
+				w = inst->written.load(std::memory_order_acquire);
+			}
+		}
+		// All or nothing: a block the worker hasn't finished plays as silence and takes nothing, so
+		// the sound carries on where it was (a late start, or a gap if the machine can't keep up,
+		// never a skip).
+		const unsigned int n = w - r >= length ? length : 0;
+
+		const int dstChannels = out->numchannels;
+		float* dst = out->buffer;
+		for (unsigned int i = 0; i < length; ++i)
+		{
+			float l = 0.0f, rr = 0.0f;
+			if (i < n)
+			{
+				const float* f = &inst->ring[((r + i) & (RingFrames - 1)) * OutCh];
+				l = f[0];
+				rr = f[1];
+			}
+			if (dstChannels == 2)
+			{
+				dst[(size_t)i * 2] = l;
+				dst[(size_t)i * 2 + 1] = rr;
+			}
+			else
+			{
+				// Unexpected layout: fold the stereo into what the mixer gave us.
+				for (int c = 0; c < dstChannels; ++c)
 				{
-					out->buffer[(size_t)i * out->numchannels + c] = out->numchannels == 1 ? 0.5f * (l + r) : (c % 2 ? r : l);
+					dst[(size_t)i * dstChannels + c] = dstChannels == 1 ? 0.5f * (l + rr) : (c % 2 ? rr : l);
 				}
 			}
 		}
-		inst->position = inst->engine.PositionSeconds();
+		inst->consumed.store(r + n, std::memory_order_release);
 		return FMOD_OK;
 	}
 
@@ -189,7 +324,7 @@ namespace
 		case PARAM_STRETCH: inst->stretch = value; return FMOD_OK;
 		case PARAM_WINDOW: inst->window = value; return FMOD_OK;
 		case PARAM_WIDTH: inst->width = value; return FMOD_OK;
-		case PARAM_POSITION: inst->requestedPosition = value; return FMOD_OK;
+		case PARAM_POSITION: inst->requestedPosition = value; Wake(inst); return FMOD_OK;
 		case PARAM_GAIN: inst->gainDb = value; return FMOD_OK;
 		case PARAM_LOWCUT: inst->lowCut = value; return FMOD_OK;
 		case PARAM_HIGHCUT: inst->highCut = value; return FMOD_OK;
@@ -353,6 +488,7 @@ namespace
 			audio->vorbis->Prewarm(audio->vorbis->Frames() - reach, reach);
 		}
 		delete inst->pending.exchange(audio);
+		Wake(inst);
 		return FMOD_OK;
 	}
 
@@ -457,7 +593,7 @@ extern "C" STEMSTRETCH_EXPORT FMOD_DSP_DESCRIPTION* F_CALL FMODGetDSPDescription
 		std::memset(&desc, 0, sizeof(desc));
 		desc.pluginsdkversion = FMOD_PLUGIN_SDK_VERSION;
 		std::snprintf(desc.name, sizeof(desc.name), "%s", "StemStretch");
-		desc.version = 0x00000300; // 0.3: Ogg Vorbis sources, decoded as they play
+		desc.version = 0x00000400; // 0.4: renders ahead on its own thread (0.3: Ogg Vorbis sources)
 		desc.mode = FMOD_DSP_MODE_GENERATOR;
 		desc.inchannels = 0;
 		desc.outchannels = StretchEngine::OutChannels;

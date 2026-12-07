@@ -28,6 +28,7 @@ does them and writes the results into what it exports.
 | Stem carried in the bank via a Studio data parameter | Yes. The WAV is added as a `DataFile` asset and referenced from the instrument's **Source** parameter. |
 | Bank builds from the command line | Yes (`tools/make_test_project.ps1`). |
 | No restarts with loop regions or sustain points | Yes. Played from the bank for 40 s, the output matches `harness core` sample for sample after 128 ms of start latency: correlation 1.000 in all three bands (v0.2), and 0.0 dB (v0.1). |
+| No dropouts in real time | Yes, from v0.4. Up to v0.3 each frame was computed in FMOD's mixer: a frame of a big window (2 s is a 131072-point FFT; multires's low band is 65536) cost about 20 ms, which overran a 10.7–21 ms mix block once per hop, heard as a scratchy cut every ~0.7 s on the bass of a real export. v0.4 renders a quarter of a second ahead on a worker thread per instance and the mixer only copies: its worst process call in real time went from 20.8 ms to under 0.1 ms, with no gaps. Output is sample-identical to v0.3 apart from a start a block or two later. |
 | Loads in Unreal (editor and packaged) | Yes, on VP branch `task/SS.1`, 2026-12-07. It loads into the editor's auditioning system and a packaged Development game's runtime system, and a looped event plays through it (about −23 dBFS). The package's smoke checks pass. |
 | StemStretch's Export for FMOD | Yes. A fresh Studio project built from the export compiles, and its six-stem event plays headless with each stem's settings. |
 
@@ -52,11 +53,16 @@ harness core   <plugin.dll> <source.wav> <out.wav> <seconds> [stretch] [width] [
 harness studio <plugin.dll> <bank dir> <event path> <out.wav> <seconds>
 ```
 
-Both commands render offline through FMOD's NRT wav writer:
+Both commands render offline through FMOD's NRT wav writer (the plug-in notices the mixer running
+faster than real time and waits for its worker, so nothing is dropped):
 
 - `core` drives the DSP directly. Any other parameter can be set by name, for example
   `Multires=0`, `Focus=0.8` or `FocusMode=0 Tonic=2`.
 - `studio` loads the banks and plays an event.
+- With `STEMSTRETCH_REALTIME=1` set, `core` runs FMOD's mixer in real time instead (no-sound
+  output, 512-frame blocks), times every `process` call of the plug-in, and checks what was played
+  for gaps (runs of 64+ silent frames). It prints the worst call and how many took over 2 ms. The
+  WAV it writes is what the mixer played.
 
 `tools/compare.py` renders the StemStretch Python reference with the same settings and compares
 it with a render: level, L/R correlation and third-octave spectra. It takes `--multires`, and
@@ -152,12 +158,12 @@ Done on VP branch `task/SS.1`; VP's `Audio/README.md` has the details.
 ## Next steps
 
 1. **Bank size, further.** Vorbis took a six-stem song to 16.8 MB. Beyond that:
-   - Mono for stems that don't need their panning (about half again).
-   - Export only the stems a scene keeps.
+   - Mono for stems that don't need their panning: StemStretch's Export for FMOD does this for
+     bass by default (a per-stem setting).
+   - Export only the stems a scene keeps: the export leaves out muted, disabled and empty stems.
    - Trim each stem to the passage that's wanted.
-   A `Position` jump decodes a new window's worth of blocks in the mixer (up to about 17 blocks
-   of 4096 frames); that is fine for occasional jumps, but should be checked if the game jumps
-   often.
+   A `Position` jump now decodes on the worker thread, not in the mixer, and is heard after the
+   quarter-second lead, like any parameter change.
 2. **VP integration:**
    - A Lounge bank with the chosen song's stems.
    - An `Area` parameter for the mix per location.

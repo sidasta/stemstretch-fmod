@@ -4,22 +4,34 @@
 //   harness core   <plugin.dll> <source.wav> <out.wav> <seconds> [stretch] [width] [window] [Name=value ...]
 //       Loads the plug-in into FMOD Core, hands it the WAV as its Source data, plays it. Any other
 //       parameter can be set by name (Multires=0, Focus=0.8, FocusMode=0, Tonic=9, LowCut=60 ...).
+//       With STEMSTRETCH_REALTIME=1 in the environment it runs the mixer in real time instead (no
+//       sound card: FMOD's no-sound output), with 512-frame blocks, and reports the plug-in's worst
+//       cost per block from FMOD's profiler and any gaps (runs of silence) in what it played.
 //   harness studio <plugin.dll> <bank dir> <event path> <out.wav> <seconds>
 //       Loads the plug-in and every bank in the folder into the Studio API and plays the
 //       event: the Source data comes from the bank. With the same stretch, width, window and
 //       seed, its output matches `harness core` on the same WAV sample for sample (after the
 //       event's start latency), which is how the spike checked the bank data and restarts.
 
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
 #include <fmod.hpp>
 #include <fmod_errors.h>
 #include <fmod_studio.hpp>
 
+#include <algorithm>
+#include <chrono>
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -118,6 +130,73 @@ namespace
 		std::exit(2);
 	}
 
+	// Real-time mode: a pass-through DSP on the master group records what the mixer played.
+	std::vector<float> Captured;
+	FMOD_RESULT F_CALL CaptureProcess(FMOD_DSP_STATE*, unsigned int length, const FMOD_DSP_BUFFER* in, const FMOD_DSP_BUFFER* out)
+	{
+		const int ch = in->numchannels;
+		std::memcpy(out->buffer, in->buffer, sizeof(float) * length * ch);
+		for (unsigned int i = 0; i < length; ++i)
+		{
+			Captured.push_back(in->buffer[(size_t)i * ch]);
+			Captured.push_back(in->buffer[(size_t)i * ch + (ch > 1 ? 1 : 0)]);
+		}
+		return FMOD_OK;
+	}
+
+	// Real-time mode times the plug-in's process calls by wrapping its description's callback.
+	FMOD_DSP_PROCESS_CALLBACK PluginProcess = nullptr;
+	FMOD_DSP_DESCRIPTION TimedDesc;
+	std::atomic<long long> WorstProcessNs{0}, SlowProcessCalls{0}, ProcessCalls{0};
+	FMOD_RESULT F_CALL TimedProcess(FMOD_DSP_STATE* state, unsigned int length, const FMOD_DSP_BUFFER* in, const FMOD_DSP_BUFFER* out)
+	{
+		const auto t0 = std::chrono::steady_clock::now();
+		const FMOD_RESULT r = PluginProcess(state, length, in, out);
+		const long long ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+		if (ns > WorstProcessNs)
+		{
+			WorstProcessNs = ns;
+		}
+		SlowProcessCalls += ns > 2000000 ? 1 : 0;
+		++ProcessCalls;
+		return r;
+	}
+
+	unsigned int LoadTimedPlugin(FMOD::System* sys, const std::string& path)
+	{
+		HMODULE module = LoadLibraryA(path.c_str());
+		if (!module)
+		{
+			std::fprintf(stderr, "can't load %s\n", path.c_str());
+			std::exit(1);
+		}
+		using GetDesc = FMOD_DSP_DESCRIPTION*(F_CALL*)();
+		auto get = reinterpret_cast<GetDesc>(GetProcAddress(module, "FMODGetDSPDescription"));
+		if (!get)
+		{
+			std::fprintf(stderr, "%s has no FMODGetDSPDescription\n", path.c_str());
+			std::exit(1);
+		}
+		TimedDesc = *get();
+		PluginProcess = TimedDesc.process;
+		TimedDesc.process = TimedProcess;
+		unsigned int handle = 0;
+		Check(sys->registerDSP(&TimedDesc, &handle), "registerDSP");
+		return handle;
+	}
+
+	void WriteFloatWav(const std::string& path, const std::vector<float>& stereo)
+	{
+		std::ofstream f(path, std::ios::binary);
+		auto u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+		auto u16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+		const uint32_t bytes = (uint32_t)(stereo.size() * sizeof(float));
+		f.write("RIFF", 4); u32(36 + bytes); f.write("WAVEfmt ", 8); u32(16);
+		u16(3); u16(2); u32(Rate); u32(Rate * 8); u16(8); u16(32);
+		f.write("data", 4); u32(bytes);
+		f.write(reinterpret_cast<const char*>(stereo.data()), bytes);
+	}
+
 	int RunCore(int argc, char** argv)
 	{
 		if (argc < 6)
@@ -130,14 +209,24 @@ namespace
 		const float width = argc > 7 ? (float)std::atof(argv[7]) : 1.0f;
 		const float window = argc > 8 ? (float)std::atof(argv[8]) : 0.25f;
 
+		#pragma warning(suppress : 4996)
+		const char* rt = std::getenv("STEMSTRETCH_REALTIME");
+		const bool realtime = rt && rt[0] == '1';
 		FMOD::System* sys = nullptr;
 		Check(FMOD::System_Create(&sys), "System_Create");
-		Check(sys->setOutput(FMOD_OUTPUTTYPE_WAVWRITER_NRT), "setOutput");
+		Check(sys->setOutput(realtime ? FMOD_OUTPUTTYPE_NOSOUND : FMOD_OUTPUTTYPE_WAVWRITER_NRT), "setOutput");
 		Check(sys->setSoftwareFormat(Rate, FMOD_SPEAKERMODE_STEREO, 0), "setSoftwareFormat");
-		Check(sys->setDSPBufferSize(Block, 4), "setDSPBufferSize");
-		Check(sys->init(32, FMOD_INIT_NORMAL, (void*)out.c_str()), "init");
+		Check(sys->setDSPBufferSize(realtime ? 512 : Block, 4), "setDSPBufferSize");
+		Check(sys->init(32, realtime ? FMOD_INIT_PROFILE_ENABLE : FMOD_INIT_NORMAL, realtime ? nullptr : (void*)out.c_str()), "init");
 		unsigned int handle = 0;
-		Check(sys->loadPlugin(plugin.c_str(), &handle), "loadPlugin");
+		if (realtime)
+		{
+			handle = LoadTimedPlugin(sys, plugin);
+		}
+		else
+		{
+			Check(sys->loadPlugin(plugin.c_str(), &handle), "loadPlugin");
+		}
 		FMOD::DSP* dsp = nullptr;
 		Check(sys->createDSPByPlugin(handle, &dsp), "createDSPByPlugin");
 		std::vector<char> bytes = ReadFile(source);
@@ -156,11 +245,78 @@ namespace
 		std::printf("source: %s (%u bytes)\n", info, len);
 		FMOD::Channel* channel = nullptr;
 		Check(sys->playDSP(dsp, nullptr, false, &channel), "playDSP");
+		if (realtime)
+		{
+			FMOD_DSP_DESCRIPTION cd = {};
+			cd.pluginsdkversion = FMOD_PLUGIN_SDK_VERSION;
+			std::snprintf(cd.name, sizeof(cd.name), "Capture");
+			cd.mode = FMOD_DSP_MODE_FILTER;
+			cd.inchannels = 2;
+			cd.outchannels = 2;
+			cd.process = CaptureProcess;
+			Captured.reserve((size_t)((seconds + 2.0) * Rate * 2));
+			FMOD::DSP* capture = nullptr;
+			Check(sys->createDSP(&cd, &capture), "createDSP(capture)");
+			FMOD::ChannelGroup* master = nullptr;
+			Check(sys->getMasterChannelGroup(&master), "getMasterChannelGroup");
+			Check(master->addDSP(0, capture), "addDSP(capture)");
+			const auto start = std::chrono::steady_clock::now();
+			while (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < seconds)
+			{
+				Check(sys->update(), "update");
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
+			master->removeDSP(capture);
+			// Gaps: runs of 64+ silent frames after the sound starts (a dropout or an underrun).
+			const size_t frames = Captured.size() / 2;
+			size_t first = 0;
+			while (first < frames && Captured[first * 2] == 0.0f && Captured[first * 2 + 1] == 0.0f)
+			{
+				++first;
+			}
+			int gaps = 0;
+			size_t run = 0, longest = 0;
+			for (size_t i = first; i < frames; ++i)
+			{
+				if (Captured[i * 2] == 0.0f && Captured[i * 2 + 1] == 0.0f)
+				{
+					++run;
+				}
+				else
+				{
+					if (run >= 64)
+					{
+						++gaps;
+						longest = std::max(longest, run);
+					}
+					run = 0;
+				}
+			}
+			std::printf("real time, 512-frame blocks (%.1f ms): plug-in process worst %.2f ms, %lld of %lld calls over 2 ms; sound from %.3f s; %d gaps, longest %zu frames\n",
+				512000.0 / Rate, WorstProcessNs / 1e6, SlowProcessCalls.load(), ProcessCalls.load(), (double)first / Rate, gaps, longest);
+			WriteFloatWav(out, Captured);
+			capture->release();
+			dsp->release();
+			sys->release();
+			return 0;
+		}
 		const long long blocks = (long long)(seconds * Rate / Block);
+		// Each update mixes one block here (non-real-time), so its time is the plug-in's cost for that
+		// block. A real-time mixer has Block / Rate seconds (21 ms) for everything.
+		double worst = 0.0, total = 0.0;
+		long long over = 0;
+		const double budget = 1000.0 * Block / Rate;
 		for (long long b = 0; b < blocks; ++b)
 		{
+			const auto t0 = std::chrono::steady_clock::now();
 			Check(sys->update(), "update");
+			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+			worst = std::max(worst, ms);
+			total += ms;
+			over += ms > budget * 0.5 ? 1 : 0;
 		}
+		std::printf("mix time per %u-frame block: mean %.2f ms, worst %.2f ms, %lld blocks over half the %.1f ms budget\n",
+			Block, total / std::max(1LL, blocks), worst, over, budget);
 		float pos = 0;
 		dsp->getParameterFloat(5, &pos, nullptr, 0);
 		std::printf("rendered %.1f s, read position %.2f s\n", seconds, pos);
