@@ -7,7 +7,9 @@
 //       With STEMSTRETCH_REALTIME=1 in the environment it runs the mixer in real time instead (no
 //       sound card: FMOD's no-sound output), with 512-frame blocks, and reports the plug-in's worst
 //       cost per block from FMOD's profiler and any gaps (runs of silence) in what it played.
-//   harness studio <plugin.dll> <bank dir> <event path> <out.wav> <seconds>
+//   harness studio <plugin.dll> <bank dir> <event path> <out.wav> <seconds> [Name@seconds=value ...]
+//       Name@seconds=value sets the event's parameter Name to value at that time (SongPosition@8=120,
+//       BassVolume@0=0); with any of them the read position is printed every second.
 //       Loads the plug-in and every bank in the folder into the Studio API and plays the
 //       event: the Source data comes from the bank. With the same stretch, width, window and
 //       seed, its output matches `harness core` on the same WAV sample for sample (after the
@@ -358,13 +360,41 @@ namespace
 		FMOD::Studio::EventInstance* inst = nullptr;
 		Check(desc->createInstance(&inst), "createInstance");
 		Check(inst->start(), "start");
+		struct Cue
+		{
+			std::string name;
+			double at;
+			float value;
+			bool done;
+		};
+		std::vector<Cue> cues;
+		for (int a = 7; a < argc; ++a)
+		{
+			const char* at = std::strchr(argv[a], '@');
+			const char* eq = at ? std::strchr(at, '=') : nullptr;
+			if (!eq)
+			{
+				std::fprintf(stderr, "expected Name@seconds=value, got %s\n", argv[a]);
+				return 2;
+			}
+			cues.push_back({std::string(argv[a], at - argv[a]), std::atof(at + 1), (float)std::atof(eq + 1), false});
+		}
 		const long long blocks = (long long)(seconds * Rate / Block);
-		const long long every = (long long)(10.0 * Rate / Block);
+		const long long every = (long long)((cues.empty() ? 10.0 : 1.0) * Rate / Block);
 		FMOD::DSP* dsp = nullptr;
 		float lastPos = -1;
 		int jumpsBack = 0;
 		for (long long b = 0; b < blocks; ++b)
 		{
+			for (Cue& cue : cues)
+			{
+				if (!cue.done && (double)b * Block / Rate >= cue.at)
+				{
+					Check(inst->setParameterByName(cue.name.c_str(), cue.value), cue.name.c_str());
+					cue.done = true;
+					std::printf("  t=%6.1f s  set %s = %g\n", (double)b * Block / Rate, cue.name.c_str(), cue.value);
+				}
+			}
 			Check(studio->update(), "update");
 			if (!dsp)
 			{
@@ -372,6 +402,11 @@ namespace
 				if (inst->getChannelGroup(&group) == FMOD_OK && group)
 				{
 					dsp = FindPlugin(group);
+					FMOD::ChannelGroup* master = nullptr;
+					if (!dsp && core->getMasterChannelGroup(&master) == FMOD_OK)
+					{
+						dsp = FindPlugin(master); // Studio's instruments sit upstream of the master, off the event's group
+					}
 					if (dsp)
 					{
 						char info[64] = {};
@@ -388,6 +423,10 @@ namespace
 			{
 				float pos = 0;
 				dsp->getParameterFloat(5, &pos, nullptr, 0);
+				if (lastPos >= 0 && pos > lastPos + 1.0f)
+				{
+					std::printf("  position jumped forward %.2f -> %.2f at %.1f s\n", lastPos, pos, (double)b * Block / Rate);
+				}
 				if (lastPos >= 0 && pos + 0.5f < lastPos)
 				{
 					++jumpsBack;
