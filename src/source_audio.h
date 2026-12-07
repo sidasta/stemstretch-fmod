@@ -1,5 +1,7 @@
 // Source audio for the stretch: decoded once from the bytes FMOD hands the plug-in.
-// The spike reads RIFF WAV (PCM 16/24/32-bit or 32-bit float, any channel count).
+// Reads RIFF WAV: PCM 16/24/32-bit, 32-bit float, or IMA ADPCM (format 0x11, 4:1 against 16-bit;
+// the stretch smears its quantisation noise into the texture, so it costs nothing audible), any
+// channel count.
 #pragma once
 
 #include <cstdint>
@@ -26,6 +28,83 @@ namespace stemstretch
 	inline uint32_t ReadU32(const unsigned char* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
 	inline uint16_t ReadU16(const unsigned char* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
+	// IMA/DVI ADPCM as Microsoft's WAV format 0x11 lays it out: each block starts with one 4-byte
+	// header per channel (the first sample as int16, the step index, a reserved byte), then the
+	// channels' 4-bit codes interleaved in 4-byte groups (8 samples per group), low nibble first.
+	inline bool DecodeImaAdpcm(const unsigned char* data, size_t size, int channels, int blockAlign,
+		int samplesPerBlock, long long factFrames, std::vector<float>& out, std::string& error)
+	{
+		static const int StepTable[89] = {
+			7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+			73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408,
+			449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+			2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630,
+			9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+			32767};
+		static const int IndexTable[16] = {-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
+		if (blockAlign <= 4 * channels || ((blockAlign - 4 * channels) % (4 * channels)) != 0)
+		{
+			error = "IMA ADPCM WAV has an unusable block size";
+			return false;
+		}
+		const int perBlock = (blockAlign - 4 * channels) * 8 / (4 * channels) + 1;
+		if (samplesPerBlock != 0 && samplesPerBlock != perBlock)
+		{
+			error = "IMA ADPCM WAV's samples per block doesn't match its block size";
+			return false;
+		}
+		const size_t blocks = size / (size_t)blockAlign;
+		long long frames = (long long)blocks * perBlock;
+		if (factFrames > 0 && factFrames < frames)
+		{
+			frames = factFrames;
+		}
+		out.assign((size_t)frames * channels, 0.0f);
+		std::vector<int> predictor(channels), index(channels);
+		for (size_t b = 0; b < blocks; ++b)
+		{
+			const unsigned char* block = data + b * (size_t)blockAlign;
+			const long long first = (long long)b * perBlock;
+			for (int c = 0; c < channels; ++c)
+			{
+				predictor[c] = (int16_t)ReadU16(block + 4 * c);
+				index[c] = block[4 * c + 2] > 88 ? 88 : block[4 * c + 2];
+				if (first < frames)
+				{
+					out[(size_t)first * channels + c] = predictor[c] / 32768.0f;
+				}
+			}
+			const unsigned char* codes = block + 4 * channels;
+			const int groups = (perBlock - 1) / 8;
+			for (int g = 0; g < groups; ++g)
+			{
+				for (int c = 0; c < channels; ++c)
+				{
+					const unsigned char* group = codes + ((size_t)g * channels + c) * 4;
+					for (int n = 0; n < 8; ++n)
+					{
+						const int code = (group[n >> 1] >> ((n & 1) * 4)) & 15;
+						const int step = StepTable[index[c]];
+						int diff = step >> 3;
+						if (code & 4) diff += step;
+						if (code & 2) diff += step >> 1;
+						if (code & 1) diff += step >> 2;
+						int p = predictor[c] + ((code & 8) ? -diff : diff);
+						predictor[c] = p < -32768 ? -32768 : (p > 32767 ? 32767 : p);
+						const int i = index[c] + IndexTable[code];
+						index[c] = i < 0 ? 0 : (i > 88 ? 88 : i);
+						const long long frame = first + 1 + (long long)g * 8 + n;
+						if (frame < frames)
+						{
+							out[(size_t)frame * channels + c] = predictor[c] / 32768.0f;
+						}
+					}
+				}
+			}
+		}
+		return true;
+	}
+
 	// Returns false with a reason if the bytes aren't a WAV file it can read.
 	inline bool DecodeWav(const unsigned char* data, size_t size, SourceAudio& out, std::string& error)
 	{
@@ -34,7 +113,8 @@ namespace stemstretch
 			error = "not a RIFF/WAVE file";
 			return false;
 		}
-		int format = 0, channels = 0, rate = 0, bits = 0;
+		int format = 0, channels = 0, rate = 0, bits = 0, blockAlign = 0, samplesPerBlock = 0;
+		long long factFrames = 0;
 		const unsigned char* pcm = nullptr;
 		size_t pcmSize = 0;
 		size_t pos = 12;
@@ -48,11 +128,20 @@ namespace stemstretch
 				format = ReadU16(body);
 				channels = ReadU16(body + 2);
 				rate = (int)ReadU32(body + 4);
+				blockAlign = ReadU16(body + 12);
 				bits = ReadU16(body + 14);
+				if (format == 0x11 && chunkSize >= 20 && avail >= 20)
+				{
+					samplesPerBlock = ReadU16(body + 18);
+				}
 				if (format == 0xFFFE && chunkSize >= 26 && avail >= 26)
 				{
 					format = ReadU16(body + 24); // WAVE_FORMAT_EXTENSIBLE: the sub-format's first two bytes
 				}
+			}
+			else if (std::memcmp(data + pos, "fact", 4) == 0 && chunkSize >= 4 && avail >= 4)
+			{
+				factFrames = ReadU32(body);
 			}
 			else if (std::memcmp(data + pos, "data", 4) == 0)
 			{
@@ -66,11 +155,22 @@ namespace stemstretch
 			error = "WAV has no fmt or data chunk";
 			return false;
 		}
+		if (format == 0x11 && bits == 4)
+		{
+			out.channels = channels;
+			out.sampleRate = rate;
+			if (!DecodeImaAdpcm(pcm, pcmSize, channels, blockAlign, samplesPerBlock, factFrames, out.samples, error))
+			{
+				return false;
+			}
+			out.frames = (long long)(out.samples.size() / channels);
+			return true;
+		}
 		const bool isFloat = format == 3 && bits == 32;
 		const bool isPcm = format == 1 && (bits == 16 || bits == 24 || bits == 32);
 		if (!isFloat && !isPcm)
 		{
-			error = "WAV must be 16/24/32-bit PCM or 32-bit float";
+			error = "WAV must be 16/24/32-bit PCM, 32-bit float or IMA ADPCM";
 			return false;
 		}
 		const int bytes = bits / 8;
